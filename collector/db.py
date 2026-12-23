@@ -422,6 +422,9 @@ def _upsert_many(table, cols, items, replace_where=None, replace_args=()):
     now = _now()
     # url은 키라서, section은 최초 소속을 유지(재수집이 다른 탭으로 뺏지 않게) 갱신에서 제외.
     _no_update = {"url", "section"}
+    if table == "news":
+        # Retain existing cluster membership until the next regrouping.
+        _no_update.add("group_key")
     set_clause = ", ".join(
         f"{c}=COALESCE(NULLIF(excluded.{c}, ''), {table}.{c})" if c in ("image_url", "source_url")
         else f"{c}=excluded.{c}" for c in cols if c not in _no_update)
@@ -599,14 +602,29 @@ def all_news_min(section="nc"):
         return [dict(r) for r in rows]
 
 
+def news_group_state(section="nc"):
+    """Hash clustering inputs inside Postgres; return only a small summary."""
+    if not _PG:
+        return None
+    cond, args = _section_cond(section)
+    with get_conn() as conn:
+        row = conn.execute(_q(
+            "SELECT md5(COALESCE(string_agg(md5(jsonb_build_array("
+            "url, source_url, title, content, published_at)::text), '' ORDER BY id), '')) AS digest, "
+            "COUNT(DISTINCT group_key) AS groups, "
+            "COUNT(*) FILTER (WHERE group_key IS NULL OR group_key='') AS missing "
+            f"FROM news WHERE {cond}"), args).fetchone()
+        return dict(row)
+
+
 def set_news_group_keys(url_to_key):
     """url→group_key 매핑으로 group_key를 일괄 갱신."""
     if not url_to_key:
         return
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.executemany(_q("UPDATE news SET group_key=? WHERE url=?"),
-                        [(k, u) for u, k in url_to_key.items()])
+        cur.executemany(_q("UPDATE news SET group_key=? WHERE url=? AND COALESCE(group_key, '') <> ?"),
+                        [(k, u, k) for u, k in url_to_key.items()])
 
 
 def all_news_fingerprints():
@@ -626,8 +644,7 @@ def all_news_urls():
 def news_needs_enrich(limit=200, section=None):
     """미처리 후보를 최신순으로 조회한다.
 
-    이미지/짧은 본문은 24시간 간격으로 재시도하되, 명백한 기사도구 문구나
-    문자깨짐 표식이 저장된 요약은 즉시 복구 후보로 잡는다.
+    이미지/짧은 본문과 깨진 요약 모두 처리 이력에 따라 24시간 간격으로 재시도한다.
     """
     stale = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
     missing = "(image_url IS NULL OR image_url = '' OR content IS NULL OR LENGTH(content) < 80)"
@@ -636,8 +653,8 @@ def news_needs_enrich(limit=200, section=None):
         "가 가 가", "�", "¦", "Ã", "Â", "¤",
     )
     bad = " OR ".join(["content LIKE ?"] * len(quality_patterns))
-    where = [f"(({missing} AND (enrich_checked_at IS NULL OR enrich_checked_at < ?)) OR ({bad}))"]
-    params = [stale, *[f"%{value}%" for value in quality_patterns]]
+    where = [f"(({missing} OR ({bad})) AND (enrich_checked_at IS NULL OR enrich_checked_at < ?))"]
+    params = [*[f"%{value}%" for value in quality_patterns], stale]
     if section:
         where.append("section = ?")
         params.append(section)
@@ -681,23 +698,24 @@ def apply_news_enrich(url_to_data):
     with get_conn() as conn:
         cur = conn.cursor()
         for u, d in (url_to_data or {}).items():
-            sets, vals = [], []
+            sets, vals, changes = [], [], []
             for col in ("image_url", "content", "source_url"):
                 if d.get(col):
                     sets.append(f"{col}=?")
                     vals.append(d[col])
+                    changes.append(f"COALESCE({col}, '') <> ?")
             if not sets:
                 continue
-            vals.append(u)
-            cur.execute(_q(f"UPDATE news SET {', '.join(sets)} WHERE url=?"), tuple(vals))
-            n += 1
+            cur.execute(_q(f"UPDATE news SET {', '.join(sets)} WHERE url=? AND ({' OR '.join(changes)})"),
+                        tuple(vals + [u] + vals))
+            n += max(cur.rowcount, 0)
     return n
 
 
 def all_news_for_filter():
     """기존 뉴스 노이즈 정리용으로 (url, title, content, category) 로드."""
     with get_conn() as conn:
-        rows = conn.execute("SELECT url, title, content, category FROM news").fetchall()
+        rows = conn.execute(_q("SELECT url, title, content, category FROM news WHERE category=?"), ("본사",)).fetchall()
         return [dict(r) for r in rows]
 
 
