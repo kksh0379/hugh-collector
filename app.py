@@ -1544,10 +1544,13 @@ def maeum_record_plan():
 # 반복 호출/재불러오기를 즉시 응답해 속도↑·DB부하↓. DB가 잠깐 죽어도 '마지막 캐시'를 내줘서
 # 화면이 비지 않고, '다시 불러오기'를 연타할 필요가 없다. 수집/초기화 시 캐시를 비운다.
 _READ_TTL = 45
+_NEWS_READ_TTL = 300
+_NEWS_API_PATH = {"nc": "/api/news", "cat": "/api/catnews", "game": "/api/gamenews",
+                  "biz": "/api/biznews", "sec": "/api/secnews"}
 
 
-def _invalidate_read_cache():
-    _PUBLIC_READS.invalidate()
+def _invalidate_read_cache(prefix=""):
+    _PUBLIC_READS.invalidate(prefix)
 
 
 def _safe_list(fetch, ttl=_READ_TTL, wait=0.75):
@@ -1589,34 +1592,34 @@ def _months_arg():
 def get_news():
     category = request.args.get("category", "all")
     months = _months_arg()
-    return _safe_list(lambda: db.list_news(category=category, section="nc", months=months))
+    return _safe_list(lambda: db.list_news(category=category, section="nc", months=months), ttl=_NEWS_READ_TTL)
 
 
 @app.get("/api/catnews")
 def get_catnews():
     category = request.args.get("category", "all")
     months = _months_arg()
-    return _safe_list(lambda: db.list_news(category=category, section="cat", months=months))
+    return _safe_list(lambda: db.list_news(category=category, section="cat", months=months), ttl=_NEWS_READ_TTL)
 
 
 @app.get("/api/gamenews")
 def get_gamenews():
     category = request.args.get("category", "all")
     months = _months_arg()
-    return _safe_list(lambda: db.list_news(category=category, section="game", months=months))
+    return _safe_list(lambda: db.list_news(category=category, section="game", months=months), ttl=_NEWS_READ_TTL)
 
 
 @app.get("/api/biznews")
 def get_biznews():
     months = _months_arg()
-    return _safe_list(lambda: db.list_news(section="biz", months=months))
+    return _safe_list(lambda: db.list_news(section="biz", months=months), ttl=_NEWS_READ_TTL)
 
 
 @app.get("/api/secnews")
 def get_secnews():
     category = request.args.get("category", "all")
     months = _months_arg()
-    return _safe_list(lambda: db.list_news(category=category, section="sec", months=months))
+    return _safe_list(lambda: db.list_news(category=category, section="sec", months=months), ttl=_NEWS_READ_TTL)
 
 
 @app.get("/api/events")
@@ -1852,13 +1855,28 @@ _last_result = {"news": None, "cat": None, "biz": None, "security": None, "board
 # 저장 정책: 키 = 원문 URL.
 #  - 뉴스는 '동일 기사(여러 매체 배포)'도 전부 저장한다(중복 제거 X). 대신 저장 후
 #    전체를 본문/제목 유사도로 클러스터링해 group_key를 부여 → 화면에서 아코디언 묶음.
+# Serialize grouping by section and skip full-content transfer when inputs are unchanged.
+_group_locks = {section: threading.Lock() for section in ("nc", "cat", "game", "biz", "sec")}
+_group_digests = {}
+
+
 def _regroup_news(section):
     """현재 저장된 섹션을 원문 URL·정규화 제목·본문 유사도로 다시 묶는다."""
-    rows = db.all_news_min(section)
-    keys = dedup.cluster_items(rows)
-    url_to_key = {row["url"]: key for row, key in zip(rows, keys) if row.get("url")}
-    db.set_news_group_keys(url_to_key)
-    return len(set(url_to_key.values()))
+    with _group_locks[section]:
+        state = db.news_group_state(section)
+        if state and not state["missing"] and _group_digests.get(section) == state["digest"]:
+            return int(state["groups"])
+        rows = db.all_news_min(section)
+        keys = dedup.cluster_items(rows)
+        url_to_key = {row["url"]: key for row, key in zip(rows, keys) if row.get("url")}
+        db.set_news_group_keys(url_to_key)
+        if state:
+            after = db.news_group_state(section)
+            if after and not after["missing"] and after["digest"] == state["digest"]:
+                _group_digests[section] = state["digest"]
+            else:
+                _group_digests.pop(section, None)
+        return len(set(url_to_key.values()))
 
 
 def _save_news(items, section="nc", replace=False):
@@ -1942,10 +1960,9 @@ def _enrich_news_images(progress=None, section="nc", limit=None):
             db.mark_news_enrich_attempt([row["url"] for row in chunk
                                         if not data.get(row["url"], {}).get("_retry")])
             n += updated
-            if updated:
-                _invalidate_read_cache()
         if n:
             _regroup_news(section)  # 원문 URL/정상화된 본문을 반영해 기존 중복도 다시 묶기
+            _invalidate_read_cache(_NEWS_API_PATH[section] + "(")
         print(f"[crawl] {section} 본문·이미지 보강 {n}/{len(rows)}건", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"[crawl] 보강 실패: {e}", flush=True)
